@@ -375,7 +375,7 @@ func TestImporter_ResumeFromState(t *testing.T) {
 	tmp := t.TempDir()
 	statePath := filepath.Join(tmp, "state.json")
 	if err := SaveState(statePath, &State{
-		Version:         1,
+		Version:         stateVersion,
 		AuthioProjectID: "proj_test",
 		LastUserOffset:  500, // skip page 1 (which has banned/no-email + padded fillers)
 	}); err != nil {
@@ -438,5 +438,47 @@ func TestImporter_StateBoundToProjectID(t *testing.T) {
 		t.Fatal("expected error when state belongs to a different project")
 	} else if !strings.Contains(err.Error(), "belongs to project") {
 		t.Errorf("unexpected error: %v", err)
+	}
+}
+
+// A dry run imports nothing, so the real run after it must import everyone.
+func TestImporter_RealRunAfterDryRun(t *testing.T) {
+	clerkSrv := mockClerk(t)
+	defer clerkSrv.Close()
+	authioSrv, st := newMockAuthio(t)
+	defer authioSrv.Close()
+	tmp := t.TempDir()
+
+	for _, dry := range []bool{true, false} {
+		imp, err := NewImporter("sk_test_clerk", authioSrv.URL, "sk_live_authio_test", "proj_test", Options{
+			DryRun: dry, IncludeUsers: true, ClerkBaseURL: clerkSrv.URL, RateLimit: 500,
+			StatePath: filepath.Join(tmp, "state.json"), ReportPath: filepath.Join(tmp, "report.csv"),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		imp.Out = io.Discard
+		if _, err := imp.Run(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !st.seenUsers["user_2NfABCdef"] || !st.seenUsers["user_2NfYZ0123"] {
+		t.Fatalf("real run skipped people after a dry run: %v", st.seenUsers)
+	}
+}
+
+func TestState_OnlyResumesWhenNobodyFailed(t *testing.T) {
+	for name, tc := range map[string]struct {
+		state State
+		want  bool
+	}{
+		"interrupted":       {State{Version: stateVersion, LastUserOffset: 500}, true},
+		"had failures":      {State{Version: stateVersion, LastUserOffset: 500, UsersErrored: 1}, false},
+		"finished, failed":  {State{Version: stateVersion, Completed: true}, false},
+		"from an older CLI": {State{Version: 1, UsersDone: true}, false},
+	} {
+		if got := tc.state.resumable(); got != tc.want {
+			t.Errorf("%s: resumable = %v, want %v", name, got, tc.want)
+		}
 	}
 }

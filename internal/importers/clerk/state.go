@@ -8,6 +8,19 @@ import (
 	"time"
 )
 
+// stateVersion is written to new state files. Version 1 files are not
+// resumed: a dry run could mark everything done, and batches that failed
+// were skipped on resume. Starting over is safe, the API never duplicates.
+const stateVersion = 2
+
+// resumable reports whether an import can carry on from s without leaving
+// anyone behind. The offsets only say how far the run got, not which rows
+// failed on the way, so any failure means starting again.
+func (s *State) resumable() bool {
+	return s.Version == stateVersion && !s.Completed &&
+		s.UsersErrored+s.OrgsErrored+s.MembershipsErrored == 0
+}
+
 // State is the resumable checkpoint persisted to disk between batches.
 // On a re-run with the same Authio project + Clerk secret, the importer
 // resumes from State.LastUserOffset / LastOrgOffset.

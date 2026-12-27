@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -64,6 +65,16 @@ type Cursor struct {
 	StartedAt     time.Time     `json:"started_at"`
 	LastUpdatedAt time.Time     `json:"last_updated_at"`
 	Summary       CursorSummary `json:"summary"`
+	// Failed holds the index of every record before LastIndex that has not
+	// been imported yet. The next run retries exactly these.
+	Failed []int `json:"failed,omitempty"`
+}
+
+// losesFailures reports whether a cursor counted failures without saying
+// which records they were. Versions up to 0.6.1 wrote those, and marked the
+// import complete, so the only safe resume is from the start.
+func (c *Cursor) losesFailures() bool {
+	return c.Summary.Errored > 0 && len(c.Failed) == 0
 }
 
 // =====================================================================
@@ -167,6 +178,10 @@ type ImportRunner struct {
 
 // Run reads the file, validates the cursor, streams through the parser,
 // and dispatches each user. Returns the final cursor + summary.
+//
+// Records that fail are kept in the cursor and Run returns an error, so the
+// command exits non-zero. Running it again retries only those records. A
+// dry run never touches the cursor file.
 func (r *ImportRunner) Run(ctx context.Context) (*Cursor, error) {
 	if r.Parser == nil {
 		return nil, errors.New("ImportRunner.Parser is required")
@@ -220,7 +235,12 @@ func (r *ImportRunner) Run(ctx context.Context) (*Cursor, error) {
 			return nil, fmt.Errorf("cursor at %s belongs to provider %q (you ran %q); pass a different file or delete the cursor", cursorPath, existing.Provider, r.Parser.Name())
 		case existing.FileSize != stat.Size() && !r.Force:
 			return nil, fmt.Errorf("cursor at %s expected file size %d, got %d (file was modified). Pass --force to ignore and restart from the cursor's last_index, or delete the cursor to start fresh", cursorPath, existing.FileSize, stat.Size())
-		case existing.Completed:
+		case r.DryRun:
+			// Preview the whole file and leave the real run's cursor alone.
+		case existing.losesFailures():
+			fmt.Fprintf(r.Out, "  The last run left %d records behind without saying which. Starting again from the top; people already imported are not duplicated.\n",
+				existing.Summary.Errored)
+		case existing.Completed && len(existing.Failed) == 0:
 			fmt.Fprintf(r.Out, "  Cursor reports this import is complete. Delete %s to re-run.\n", cursorPath)
 			return existing, nil
 		default:
@@ -239,12 +259,41 @@ func (r *ImportRunner) Run(ctx context.Context) (*Cursor, error) {
 	limiter := newRateLimiter(r.RateLimit, r.NowFunc, r.SleepFunc)
 
 	startIndex := cursor.LastIndex
+	retry := make(map[int]bool, len(cursor.Failed))
+	for _, i := range cursor.Failed {
+		retry[i] = true
+	}
 	idx := -1
 	processed := 0
+	failedInARow := 0
+	cursor.Completed = false
+
+	save := func() error {
+		if r.DryRun {
+			return nil
+		}
+		return saveCursor(cursorPath, cursor)
+	}
+	// done records that idx has been dealt with, one way or the other.
+	done := func(ok bool) {
+		cursor.Failed = slices.DeleteFunc(cursor.Failed, func(i int) bool { return i == idx })
+		if !ok {
+			cursor.Failed = append(cursor.Failed, idx)
+		}
+		cursor.Summary.Errored = len(cursor.Failed)
+		cursor.LastIndex = max(cursor.LastIndex, idx+1)
+	}
+
+	// Some parsers swallow an error returned from emit, so a reason to stop
+	// is kept here as well.
+	var stopped error
 
 	emit := func(u SourceUser) error {
+		if stopped != nil {
+			return stopped
+		}
 		idx++
-		if idx < startIndex {
+		if idx < startIndex && !retry[idx] {
 			return nil
 		}
 		select {
@@ -256,55 +305,83 @@ func (r *ImportRunner) Run(ctx context.Context) (*Cursor, error) {
 
 		if u.Email == "" {
 			cursor.Summary.Skipped++
-			cursor.LastIndex = idx + 1
+			done(true)
 			r.maybeProgress(processed, cursor)
 			return nil
 		}
 
 		if r.DryRun {
 			cursor.Summary.Created++ // dry-run optimistically counts as create
-			cursor.LastIndex = idx + 1
+			done(true)
 			r.maybeProgress(processed, cursor)
 			return nil
 		}
 
 		limiter.Wait()
-		status, _, err := r.postUser(ctx, u)
+		status, raw, err := r.postUser(ctx, u)
 		switch {
-		case err != nil:
-			cursor.Summary.Errored++
-			fmt.Fprintf(r.Out, "    err   %s — %v\n", u.Email, err)
-		case status == http.StatusCreated:
+		case ctx.Err() != nil:
+			stopped = ctx.Err()
+			return stopped
+		case err == nil && status == http.StatusCreated:
 			cursor.Summary.Created++
-		case status == http.StatusOK:
+			done(true)
+		case err == nil && status == http.StatusOK:
 			cursor.Summary.Existed++
+			done(true)
 		default:
-			cursor.Summary.Errored++
+			if err == nil {
+				err = fmt.Errorf("HTTP %d: %s", status, truncate(strings.TrimSpace(string(raw)), 200))
+			}
+			if status == http.StatusUnauthorized || status == http.StatusForbidden {
+				// Nobody else will get through with this key either.
+				stopped = fmt.Errorf("the API key was refused: %w", err)
+				return stopped
+			}
+			fmt.Fprintf(r.Out, "    err   %s — %v\n", u.Email, err)
+			done(false)
+			if status != 0 && !transientStatus(status) {
+				failedInARow = 0
+				break
+			}
+			if failedInARow++; failedInARow >= importStopAfter {
+				stopped = fmt.Errorf("stopped after %d records in a row could not be sent: %w", failedInARow, err)
+				return stopped
+			}
+			r.maybeProgress(processed, cursor)
+			return nil
 		}
-		cursor.LastIndex = idx + 1
+		failedInARow = 0
 		// Persist cursor every 25 records so a kill-9 doesn't lose much.
 		if processed%25 == 0 {
-			_ = saveCursor(cursorPath, cursor)
+			_ = save()
 		}
 		r.maybeProgress(processed, cursor)
 		return nil
 	}
 
-	if err := r.Parser.Parse(ctx, f, emit); err != nil {
-		_ = saveCursor(cursorPath, cursor)
-		return cursor, err
+	err = r.Parser.Parse(ctx, f, emit)
+	if stopped != nil {
+		err = stopped
+	}
+	if err != nil {
+		_ = save()
+		return cursor, fmt.Errorf("import not finished, run the same command again to continue: %w", err)
 	}
 
-	cursor.Completed = true
-	if err := saveCursor(cursorPath, cursor); err != nil {
+	cursor.Completed = len(cursor.Failed) == 0
+	if err := save(); err != nil {
 		return cursor, err
 	}
-	if cursor.Summary.Errored == 0 {
+	if cursor.Completed && !r.DryRun {
 		_ = os.Remove(cursorPath)
 	}
 
 	fmt.Fprintf(r.Out, "  Done. created=%d existed=%d skipped=%d errored=%d\n",
 		cursor.Summary.Created, cursor.Summary.Existed, cursor.Summary.Skipped, cursor.Summary.Errored)
+	if n := len(cursor.Failed); n > 0 {
+		return cursor, fmt.Errorf("%d record(s) were not imported; run the same command again to retry just those", n)
+	}
 	return cursor, nil
 }
 
@@ -321,16 +398,19 @@ func (r *ImportRunner) postUser(ctx context.Context, u SourceUser) (int, []byte,
 		"name":           u.Name,
 		"email_verified": u.EmailVerified,
 	})
-	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, r.APIURL+"/v1/users", bytes.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+r.APIKey)
-	req.Header.Set("User-Agent", r.UserAgent)
-	resp, err := r.HTTP.Do(req)
+	resp, raw, err := sendWithRetry(ctx, r.HTTP, r.SleepFunc, func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, r.APIURL+"/v1/users", bytes.NewReader(body))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+r.APIKey)
+		req.Header.Set("User-Agent", r.UserAgent)
+		return req, nil
+	})
 	if err != nil {
 		return 0, nil, err
 	}
-	defer resp.Body.Close()
-	raw, _ := io.ReadAll(resp.Body)
 	return resp.StatusCode, raw, nil
 }
 

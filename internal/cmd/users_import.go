@@ -7,8 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -46,6 +46,7 @@ type usersImportSummary struct {
 	Failed             int `json:"failed"`
 	MembershipsCreated int `json:"memberships_created"`
 	MembershipsExisted int `json:"memberships_existed"`
+	MembershipsFailed  int `json:"memberships_failed"`
 }
 
 // UsersImport runs `authio users import`.
@@ -120,8 +121,9 @@ func UsersImport(args []string) error {
 	fmt.Printf("  failed:               %d\n", summary.Failed)
 	fmt.Printf("  memberships created:  %d\n", summary.MembershipsCreated)
 	fmt.Printf("  memberships existed:  %d\n", summary.MembershipsExisted)
-	if summary.Failed > 0 {
-		return fmt.Errorf("%d user(s) failed", summary.Failed)
+	fmt.Printf("  memberships failed:   %d\n", summary.MembershipsFailed)
+	if summary.Failed > 0 || summary.MembershipsFailed > 0 {
+		return fmt.Errorf("%d user(s) and %d membership(s) failed; run the same command again to retry", summary.Failed, summary.MembershipsFailed)
 	}
 	return nil
 }
@@ -316,6 +318,7 @@ type usersImportRunner struct {
 	DuplicatePolicy string
 	DryRun          bool
 	HTTP            *http.Client
+	SleepFunc       func(time.Duration) // waits between retries; injectable for tests
 }
 
 func (r *usersImportRunner) Run(ctx context.Context, rows []importUserRow) (*usersImportSummary, error) {
@@ -363,6 +366,7 @@ func (r *usersImportRunner) Run(ctx context.Context, rows []importUserRow) (*use
 		}
 		mem, err := r.ensureMembership(ctx, orgID, userID, role)
 		if err != nil {
+			summary.MembershipsFailed++
 			fmt.Fprintf(os.Stderr, "  ! membership %s → %s: %v\n", row.Email, orgID, err)
 			continue
 		}
@@ -424,7 +428,7 @@ func (r *usersImportRunner) importUser(ctx context.Context, row importUserRow) (
 }
 
 func (r *usersImportRunner) lookupUserByEmail(ctx context.Context, email string) (string, error) {
-	status, body, err := r.api(ctx, http.MethodGet, "/v1/users?email="+email+"&limit=1", nil)
+	status, body, err := r.api(ctx, http.MethodGet, "/v1/users?email="+url.QueryEscape(email)+"&limit=1", nil)
 	if err != nil {
 		return "", err
 	}
@@ -490,27 +494,23 @@ func (r *usersImportRunner) ensureMembership(ctx context.Context, orgID, userID,
 }
 
 func (r *usersImportRunner) api(ctx context.Context, method, path string, body any) (int, []byte, error) {
-	var rdr io.Reader
+	var buf []byte
 	if body != nil {
-		buf, err := json.Marshal(body)
-		if err != nil {
+		var err error
+		if buf, err = json.Marshal(body); err != nil {
 			return 0, nil, err
 		}
-		rdr = bytes.NewReader(buf)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, r.APIURL+path, rdr)
-	if err != nil {
-		return 0, nil, err
-	}
-	req.Header.Set("Authorization", "Bearer "+r.APIKey)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", "authio-cli-users-import/1.0")
-	resp, err := r.HTTP.Do(req)
-	if err != nil {
-		return 0, nil, err
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	resp, raw, err := sendWithRetry(ctx, r.HTTP, r.SleepFunc, func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, method, r.APIURL+path, bytes.NewReader(buf))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Authorization", "Bearer "+r.APIKey)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("User-Agent", "authio-cli-users-import/1.0")
+		return req, nil
+	})
 	if err != nil {
 		return 0, nil, err
 	}

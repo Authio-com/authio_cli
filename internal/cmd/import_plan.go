@@ -44,6 +44,9 @@ type UserRecord struct {
 	// list. WorkOS produces N-element lists when the same email appears
 	// in multiple WorkOS orgs (the "marquee" merge moment).
 	SourceExternalIDs []string `json:"source_external_ids,omitempty"`
+	// unproven lists the source accounts whose email the old provider had
+	// not verified. See dropUnprovenIdentities.
+	unproven []string
 }
 
 type OrgRecord struct {
@@ -197,6 +200,40 @@ func mapRole(sourceRole string) string {
 }
 
 // addWarning appends a unique warning to the plan.
+// dropUnprovenIdentities removes social and SSO links that came from an
+// account with an unverified email, when that account was merged with others
+// sharing the address.
+//
+// An unverified email is only a claim. Linking such an account's sign-in to
+// the merged user would let whoever made the claim into the real owner's
+// account. The person can still sign in by email and link it again.
+//
+// Safe to call more than once.
+func (p *ImportPlan) dropUnprovenIdentities() {
+	drop := map[string]string{} // source external id -> email
+	for _, u := range p.Users {
+		if len(u.SourceExternalIDs) < 2 {
+			continue
+		}
+		for _, id := range u.unproven {
+			drop[id] = u.Email
+		}
+	}
+	if len(drop) == 0 {
+		return
+	}
+	kept := p.Identities[:0]
+	for _, ident := range p.Identities {
+		if email, bad := drop[ident.UserExternalID]; bad {
+			p.addWarning("%s: did not link %s from %s, its email was never verified and another account uses the same address",
+				email, ident.Kind, ident.UserExternalID)
+			continue
+		}
+		kept = append(kept, ident)
+	}
+	p.Identities = kept
+}
+
 func (p *ImportPlan) addWarning(format string, args ...any) {
 	msg := fmt.Sprintf(format, args...)
 	for _, w := range p.Warnings {

@@ -353,6 +353,7 @@ func runPlanImport(parser PlanParser, args []string) error {
 		}
 	}
 
+	plan.dropUnprovenIdentities()
 	if flags.DryRun {
 		// Print the plan as JSON for inspection / the dashboard preview.
 		enc := json.NewEncoder(os.Stdout)
@@ -390,8 +391,14 @@ func runPlanImport(parser PlanParser, args []string) error {
 		EmitJSON: flags.JSON,
 		HTTP:     &http.Client{Timeout: 30 * time.Second},
 	}
-	_, err = runner.Run(context.Background(), plan)
-	return err
+	stats, err := runner.Run(context.Background(), plan)
+	if err != nil {
+		return err
+	}
+	if stats.Errored > 0 {
+		return fmt.Errorf("%d record(s) were not imported (listed above); run the same command again to retry, nothing is duplicated", stats.Errored)
+	}
+	return nil
 }
 
 // =====================================================================

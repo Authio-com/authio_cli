@@ -163,6 +163,8 @@ authio dev --port 9000 --target https://identity.authio.com
 
 Reads an Auth0 user-export (JSON array or NDJSON), POSTs each user to `/v1/users` on the management-api. Idempotent on `(project_id, email)` — re-running picks up where it left off via a `.authio-import.cursor` file next to the input.
 
+When the server is busy, each write is retried with a pause. If a record still can't be sent, the command says so, exits non-zero, and running it again retries only what was missed.
+
 Authio never imports password hashes. Existing users get a magic-link enrollment invitation on their first attempted sign-in.
 
 Live importers are available for `auth0`, `clerk`, `cognito`, `firebase`, and `supabase` (via `authio migrate run --live`). File-based `--input` bundles work for every provider.

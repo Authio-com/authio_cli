@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 )
 
@@ -236,6 +237,9 @@ func (x *userIndex) upsert(u UserRecord) *UserRecord {
 	if key == "" {
 		return nil
 	}
+	if !u.EmailVerified {
+		u.unproven = append(slices.Clone(u.SourceExternalIDs), u.ExternalID)
+	}
 	if existing, ok := x.byEmail[key]; ok {
 		if !x.merge {
 			return existing
@@ -255,6 +259,7 @@ func (x *userIndex) upsert(u UserRecord) *UserRecord {
 		if u.EmailVerified {
 			existing.EmailVerified = true
 		}
+		existing.unproven = append(existing.unproven, u.unproven...)
 		if u.MigrationPendingEmail {
 			existing.MigrationPendingEmail = true
 		}

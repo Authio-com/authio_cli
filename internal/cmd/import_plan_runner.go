@@ -34,6 +34,8 @@ type PlanRunner struct {
 	ExtraHeaders map[string]string
 	// TargetOrganizationID pins memberships to an existing Authio org.
 	TargetOrganizationID string
+	// SleepFunc waits between retries; injectable for tests.
+	SleepFunc func(time.Duration)
 	// RecordErrors collects per-record failures for the dashboard.
 	RecordErrors []RecordError
 }
@@ -66,6 +68,7 @@ func (p *PlanRunner) Run(ctx context.Context, plan *ImportPlan) (PlanStats, erro
 		p.Out = os.Stdout
 	}
 
+	plan.dropUnprovenIdentities()
 	stats := plan.Stats
 	p.emit(map[string]any{"event": "begin", "provider": plan.Provider, "users": len(plan.Users), "orgs": len(plan.Orgs), "memberships": len(plan.Memberships)})
 
@@ -290,33 +293,32 @@ func truncate(s string, n int) string {
 }
 
 func (p *PlanRunner) doJSON(ctx context.Context, method, path string, body any) (*http.Response, []byte, error) {
-	var reader io.Reader
+	var buf []byte
 	if body != nil {
-		buf, err := json.Marshal(body)
-		if err != nil {
+		var err error
+		if buf, err = json.Marshal(body); err != nil {
 			return nil, nil, err
 		}
-		reader = bytes.NewReader(buf)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, p.APIURL+path, reader)
-	if err != nil {
-		return nil, nil, err
-	}
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	req.Header.Set("Authorization", "Bearer "+p.APIKey)
-	req.Header.Set("User-Agent", "authio-cli-import/0.1")
-	for k, v := range p.ExtraHeaders {
-		req.Header.Set(k, v)
-	}
-	resp, err := p.HTTP.Do(req)
-	if err != nil {
-		return nil, nil, err
-	}
-	raw, _ := io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
-	return resp, raw, nil
+	return sendWithRetry(ctx, p.HTTP, p.SleepFunc, func() (*http.Request, error) {
+		var reader io.Reader
+		if body != nil {
+			reader = bytes.NewReader(buf)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, p.APIURL+path, reader)
+		if err != nil {
+			return nil, err
+		}
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		req.Header.Set("Authorization", "Bearer "+p.APIKey)
+		req.Header.Set("User-Agent", "authio-cli-import/0.1")
+		for k, v := range p.ExtraHeaders {
+			req.Header.Set(k, v)
+		}
+		return req, nil
+	})
 }
 
 func (p *PlanRunner) assertTargetOrg(ctx context.Context, orgID string) error {

@@ -141,16 +141,21 @@ func (i *Importer) Run(ctx context.Context) (*Summary, error) {
 	if err != nil {
 		return nil, fmt.Errorf("load resume state: %w", err)
 	}
-	if state == nil {
+	if state != nil && state.AuthioProjectID != "" && state.AuthioProjectID != i.AuthioProjectID {
+		return nil, fmt.Errorf("resume state belongs to project %q but importer targets %q — delete %s or use --resume-from",
+			state.AuthioProjectID, i.AuthioProjectID, resumePath)
+	}
+	if state != nil && !state.resumable() {
+		fmt.Fprintln(i.Out, "  The last run left some records behind. Starting again from the top; people already imported are not duplicated.")
+		state = nil
+	}
+	if state == nil || i.Options.DryRun {
 		state = &State{
-			Version:         1,
+			Version:         stateVersion,
 			AuthioProjectID: i.AuthioProjectID,
 			ClerkBaseURL:    i.Options.ClerkBaseURL,
 			StartedAt:       i.NowFunc().UTC(),
 		}
-	} else if state.AuthioProjectID != "" && state.AuthioProjectID != i.AuthioProjectID {
-		return nil, fmt.Errorf("resume state belongs to project %q but importer targets %q — delete %s or use --resume-from",
-			state.AuthioProjectID, i.AuthioProjectID, resumePath)
 	}
 
 	summary := &Summary{
@@ -169,7 +174,7 @@ func (i *Importer) Run(ctx context.Context) (*Summary, error) {
 			return summary, err
 		}
 		state.UsersDone = true
-		if err := SaveState(statePath, state); err != nil {
+		if err := i.saveState(statePath, state); err != nil {
 			return summary, err
 		}
 	}
@@ -180,7 +185,7 @@ func (i *Importer) Run(ctx context.Context) (*Summary, error) {
 			return summary, err
 		}
 		state.OrgsDone = true
-		if err := SaveState(statePath, state); err != nil {
+		if err := i.saveState(statePath, state); err != nil {
 			return summary, err
 		}
 	}
@@ -193,7 +198,7 @@ func (i *Importer) Run(ctx context.Context) (*Summary, error) {
 	}
 
 	state.Completed = true
-	if err := SaveState(statePath, state); err != nil {
+	if err := i.saveState(statePath, state); err != nil {
 		return summary, err
 	}
 
@@ -213,7 +218,19 @@ func (i *Importer) Run(ctx context.Context) (*Summary, error) {
 	if summary.ReportPath != "" {
 		fmt.Fprintf(i.Out, "  Per-row report: %s\n", summary.ReportPath)
 	}
+	if errd > 0 {
+		return summary, fmt.Errorf("%d record(s) were not imported; run the same command again to retry, nothing is duplicated", errd)
+	}
 	return summary, nil
+}
+
+// saveState checkpoints progress. A dry run imports nothing, so it must not
+// leave a checkpoint that tells the real run everything is done.
+func (i *Importer) saveState(path string, state *State) error {
+	if i.Options.DryRun {
+		return nil
+	}
+	return SaveState(path, state)
 }
 
 // importUsers paginates Clerk users and ships each page as a single
@@ -247,7 +264,7 @@ func (i *Importer) importUsers(ctx context.Context, state *State, statePath stri
 			}
 		}
 		state.LastUserOffset = offset + len(page.Users)
-		if err := SaveState(statePath, state); err != nil {
+		if err := i.saveState(statePath, state); err != nil {
 			return false, err
 		}
 		fmt.Fprintf(i.Out, "    users batch offset=%d size=%d (cumulative imported=%d existed=%d skipped=%d errored=%d)\n",
@@ -307,7 +324,7 @@ func (i *Importer) importOrgs(ctx context.Context, state *State, statePath strin
 			}
 		}
 		state.LastOrgOffset = offset + len(page.Orgs)
-		if err := SaveState(statePath, state); err != nil {
+		if err := i.saveState(statePath, state); err != nil {
 			return false, err
 		}
 		fmt.Fprintf(i.Out, "    orgs batch offset=%d size=%d (cumulative imported=%d existed=%d errored=%d)\n",
@@ -393,7 +410,7 @@ func (i *Importer) importMemberships(ctx context.Context, state *State, statePat
 		if err := i.shipMembershipBatch(ctx, batch, state); err != nil {
 			return err
 		}
-		if err := SaveState(statePath, state); err != nil {
+		if err := i.saveState(statePath, state); err != nil {
 			return err
 		}
 	}

@@ -3,6 +3,7 @@ package cmd
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -15,6 +16,24 @@ import (
 // cliUserAgent is sent on every CLI-originated request so the platform
 // can distinguish CLI traffic from SDK traffic in logs.
 const cliUserAgent = "authio-cli"
+
+// keyExpiredMessage is the single line shown when the management API
+// rejects the profile's key with 401. It never includes the key or the
+// response body.
+const keyExpiredMessage = "Your Authio CLI key has expired or was revoked. Run `authio login` again (add --profile NAME if you use a named profile)."
+
+// errKeyExpired is returned by commands whose authenticated call got 401.
+var errKeyExpired = errors.New(keyExpiredMessage)
+
+// keyRejected maps a 401 from an authenticated call to errKeyExpired.
+// Every other status, and a nil result, returns nil so callers keep
+// their own handling.
+func keyRejected(res *apiResult) error {
+	if res != nil && res.status == http.StatusUnauthorized {
+		return errKeyExpired
+	}
+	return nil
+}
 
 // sharedHTTPClient has a sane timeout so `doctor`/`whoami` never hang on a
 // black-holed network. `listen` builds its own client with a longer

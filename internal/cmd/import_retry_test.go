@@ -128,8 +128,8 @@ func TestRunnerStopsWhenKeyIsRefused(t *testing.T) {
 	srv, attempts := importServer(t, func(string, int) int { return http.StatusUnauthorized })
 	file := writeFile(t, "users.json", clerkFixture)
 	c, err := fileRunner(srv, file, nil).Run(context.Background())
-	if err == nil || !strings.Contains(err.Error(), "key was refused") {
-		t.Fatalf("err = %v", err)
+	if err == nil || err.Error() != expiredKeyWant {
+		t.Fatalf("err = %v, want %q", err, expiredKeyWant)
 	}
 	if len(attempts) != 1 || c.LastIndex != 0 {
 		t.Fatalf("should stop at the first record: %v %+v", attempts, c)

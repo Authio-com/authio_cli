@@ -20,7 +20,7 @@ const cliUserAgent = "authio-cli"
 // keyExpiredMessage is the single line shown when the management API
 // rejects the profile's key with 401. It never includes the key or the
 // response body.
-const keyExpiredMessage = "Your Authio CLI key has expired or was revoked. Run `authio login` again."
+const keyExpiredMessage = "Your Authio CLI key has expired or was revoked. Run `authio login` again (add --profile NAME if you use a named profile)."
 
 // errKeyExpired is returned by commands whose authenticated call got 401.
 var errKeyExpired = errors.New(keyExpiredMessage)

@@ -11,7 +11,7 @@ import (
 	"github.com/Authio-com/authio_cli/internal/credentials"
 )
 
-const expiredKeyWant = "Your Authio CLI key has expired or was revoked. Run `authio login` again."
+const expiredKeyWant = "Your Authio CLI key has expired or was revoked. Run `authio login` again (add --profile NAME if you use a named profile)."
 
 // rejectingAPI answers /v1/projects/me with the given status and a body
 // that echoes the key it was sent, so the test can prove neither the key

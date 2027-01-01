@@ -58,6 +58,9 @@ func envShow(args []string) error {
 	if err != nil {
 		return fmt.Errorf("reach management API: %w", err)
 	}
+	if err := keyRejected(res); err != nil {
+		return err
+	}
 	if res.status != 200 {
 		return fmt.Errorf("GET /v1/projects/me returned %d: %s", res.status, string(res.body))
 	}

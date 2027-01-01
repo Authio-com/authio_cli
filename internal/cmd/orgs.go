@@ -74,8 +74,8 @@ func orgsCreate(args []string) error {
 	if err != nil {
 		return fmt.Errorf("create organization: %w", err)
 	}
-	if res.status == 401 {
-		return fmt.Errorf("credentials for profile %q are invalid or revoked — run `authio login --profile %s`", profileName, profileName)
+	if err := keyRejected(res); err != nil {
+		return err
 	}
 	if res.status != 201 {
 		return fmt.Errorf("POST /v1/organizations returned %d: %s", res.status, string(res.body))

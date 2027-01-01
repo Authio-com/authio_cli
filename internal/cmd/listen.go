@@ -103,8 +103,8 @@ func Listen(args []string) error {
 	if err != nil {
 		return fmt.Errorf("reach management API: %w", err)
 	}
-	if meRes.status == 401 {
-		return fmt.Errorf("credentials for profile %q are invalid — run `authio login --profile %s`", name, name)
+	if err := keyRejected(meRes); err != nil {
+		return err
 	}
 	if meRes.status != 200 {
 		return fmt.Errorf("GET /v1/projects/me returned %d: %s", meRes.status, string(meRes.body))

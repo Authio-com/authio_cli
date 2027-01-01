@@ -333,7 +333,12 @@ func (r *ImportRunner) Run(ctx context.Context) (*Cursor, error) {
 			if err == nil {
 				err = fmt.Errorf("HTTP %d: %s", status, truncate(strings.TrimSpace(string(raw)), 200))
 			}
-			if status == http.StatusUnauthorized || status == http.StatusForbidden {
+			if status == http.StatusUnauthorized {
+				// Expired or revoked key: nobody else will get through with it.
+				stopped = errKeyExpired
+				return stopped
+			}
+			if status == http.StatusForbidden {
 				// Nobody else will get through with this key either.
 				stopped = fmt.Errorf("the API key was refused: %w", err)
 				return stopped
@@ -366,6 +371,10 @@ func (r *ImportRunner) Run(ctx context.Context) (*Cursor, error) {
 	}
 	if err != nil {
 		_ = save()
+		if errors.Is(err, errKeyExpired) {
+			// The cursor is saved, so the import resumes once the user logs in again.
+			return cursor, err
+		}
 		return cursor, fmt.Errorf("import not finished, run the same command again to continue: %w", err)
 	}
 

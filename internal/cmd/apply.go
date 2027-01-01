@@ -310,6 +310,9 @@ func clearanceImportCall(p *credentials.Profile, doc string, dryRun bool) (*clea
 	if err != nil {
 		return nil, err
 	}
+	if err := keyRejected(res); err != nil {
+		return nil, err
+	}
 	if res.status != 200 {
 		var body struct {
 			Code    string   `json:"code"`
@@ -375,6 +378,9 @@ func (s clearanceImportSummary) describe() string {
 }
 
 func apiError(res *apiResult, ctx string) error {
+	if err := keyRejected(res); err != nil {
+		return err
+	}
 	var body struct {
 		Code    string `json:"code"`
 		Message string `json:"message"`

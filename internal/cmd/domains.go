@@ -194,6 +194,9 @@ func printDomainCreate(body []byte) error {
 }
 
 func apiStatusError(what string, status int, body []byte) error {
+	if status == 401 {
+		return errKeyExpired
+	}
 	var payload struct {
 		Code    string `json:"code"`
 		Message string `json:"message"`
